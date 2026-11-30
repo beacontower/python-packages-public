@@ -25,15 +25,21 @@ The package is for code that works with a Beacon Tower tenant's data from Python
 pipelines and data science first, and scripts and integrations next. It answers in pydantic
 models and pandas DataFrames, so the data goes straight into analysis.
 
-- **Metadata:** the organizations, assets, models (their DTDL: signals, units, types),
-  devices, enrollment groups, providers and the asset graph that the login may see.
+- **Metadata:** the organizations, assets (with their tags), models (their DTDL: signals,
+  units, types), devices, enrollment groups, providers and the asset graph that the login
+  may see.
 - **Timeseries:** what assets report, read through the timeseries API or straight from
   TimescaleDB. It gives averages and time-weighted averages per bin, the value as of
-  fixed times, raw readings, the latest value, and every reading of an asset.
+  fixed times, raw readings, the latest value, and every reading of an asset. For several
+  assets at once it gives the newest value and the readings of a period, of any kind:
+  numbers, strings, booleans and objects.
+- **Desired properties:** writing the values wanted of an asset's properties, which Beacon
+  Tower routes to the asset's provider.
 - **API providers:** the sources the API provider polls (weather, electricity prices,
   exchange rates). It shows their state, and makes and removes their instances.
 
-Everything is read-only, apart from making and removing API provider instances. It doesn't
+It reads, and it writes two things: the desired properties of an asset, and API provider
+instances, which it makes and removes. It doesn't
 cover the rest of the platform: registering or onboarding devices, writing telemetry,
 users and permissions, dashboards, alarms or live streams. It has no async client.
 
@@ -65,6 +71,7 @@ python examples/login.py
 | `login.py` | logging in, and where the API is |
 | `organizations.py` | organizations, and the assets and models in each |
 | `assets_and_models.py` | assets, a model, and the signals and properties it defines |
+| `assets_by_tag.py` | the tags assets carry, and the assets with a given tag |
 | `devices.py` | devices, enrollment groups and a group's devices |
 | `providers.py` | the providers that bring data in |
 | `graph.py` | the asset graph |
@@ -74,6 +81,9 @@ python examples/login.py
 | `values_at_times.py` | the value at fixed times |
 | `raw_values.py` | every reading of a signal in a period |
 | `dump_values.py` | every reading of an asset, all signals |
+| `latest_of_any_type.py` | the newest value of every signal and property of several assets: numbers, strings, booleans, objects |
+| `rows.py` | the readings of a signal for several assets at once, and the property values an asset reported |
+| `set_desired_property.py` | setting the desired value of a property and reading it back (writes; asks for `--yes`) |
 | `from_postgres.py` | the same reads straight from TimescaleDB |
 | `api_provider_status.py` | which API provider sources are on, and their instances |
 | `api_provider_instance.py` | making, reading and removing instances for Malmö's weather and SE4 prices (writes; asks for `--yes`) |
@@ -94,6 +104,33 @@ The address is the one you open Beacon Tower at in a browser; the client finds t
 from it. The API's own address (`https://<host>/api/v1`) works as well; pass `resolve_url=False`
 to have any address used exactly as given. For a deployment signed by its own
 certificate authority, pass `verify="<path to its CA bundle>"`.
+
+### Tags
+
+Each asset carries its tags as `"key:value"` strings, and `get_assets(tags=[...])` selects
+the assets that carry every tag given:
+
+```python
+north = bt.get_assets(tags=["site:north"])
+for asset in north:
+    print(asset.id, asset.tags, asset.tag("line"))  # pump-1 ['site:north', 'line:A'] A
+```
+
+`tags` goes together with the organization scope: `bt.get_assets(relations, tags=["site:north"])`.
+
+### Desired properties
+
+`set_desired_properties` writes the values wanted of an asset's properties: numbers,
+strings, booleans, or objects and lists, as the asset's model defines each.
+
+```python
+bt.set_desired_properties("pump-1", {"setpoint": 21.5, "mode": "auto"})
+```
+
+Beacon Tower routes the values to the asset's provider and answers once the provider has
+taken them, so a call that returns has been delivered. The call has 60 seconds for that,
+or the client's own `timeout` when that is longer; `timeout=` on the call sets another.
+What was asked is read back with `get_rows(..., types=["propertyDesired"])`, below.
 
 ## Timeseries
 
@@ -127,6 +164,8 @@ hourly = telemetry.get_values_range(
 | `get_values_range` | per bin: the average (`do_average`), the time-weighted average (`do_twa`), or by default the reading as of each bin label; `raw_values` gives the readings themselves |
 | `get_time_weighted_average` | per bin, each reading weighed by how long it stood |
 | `dump_values` | every reading of an asset in a period |
+| `get_latest_values` | the newest value of each signal or property of several assets, of any kind and any age |
+| `get_rows` | every reading of the signals or properties of several assets in a period, of any kind |
 | `check_connection` | raises unless the source is reachable with the credentials |
 
 An existing `BeaconTowerClient` can be reused: `TelemetryClient.from_beacon_tower_client(bt)`.
@@ -134,6 +173,32 @@ An existing `BeaconTowerClient` can be reused: `TelemetryClient.from_beacon_towe
 The value a read falls back to (`default_if_none_value`, `default_value_if_none`) must be a finite
 number, an int or a float. NaN, infinity or anything else raises `ValueError` or `TypeError` before
 anything is read. Count empty bins with `cnt`, which `return_count=True` gives.
+
+### Values of any kind, for several assets
+
+`get_latest_values` and `get_rows` take several assets and several names in one call and
+answer values as they are stored: numbers, strings and booleans, and objects and lists as
+dicts and lists. Both answer a long DataFrame with the columns `asset_id`,
+`timeseries_name`, `type`, `time` (UTC) and `value`, and both read through the timeseries
+API (`TelemetryClient.from_api` or `from_beacon_tower_client`).
+
+```python
+pumps = [asset.id for asset in bt.get_assets(tags=["site:north"])]
+
+# The newest value of each, whatever its age: one row per asset and name.
+latest = telemetry.get_latest_values(pumps, ["mode", "setpoint", "schedule"])
+
+# Every reading of a period, oldest first.
+power = telemetry.get_rows(pumps, ["power"], datetime(2026, 11, 2, tzinfo=UTC), datetime(2026, 11, 9, tzinfo=UTC))
+asked = telemetry.get_rows("pump-1", "setpoint", datetime(2026, 1, 1, tzinfo=UTC), types=["propertyDesired"])
+```
+
+`types` names the timeseries types read. `get_latest_values` looks in `telemetry` and
+`propertyReported` (what an asset reports of a property) and returns the newest reading
+among them. `get_rows` reads `telemetry` by default, and `propertyReported` or
+`propertyDesired` (what was asked of the asset) when named. Its period ends now when
+`dt_end` is omitted and may be of any length: the API takes up to 366 days in one query, and
+`get_rows` reads a longer period in consecutive parts.
 
 ### Where the two sources differ
 

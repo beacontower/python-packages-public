@@ -22,10 +22,9 @@ import httpx
 import pandas as pd
 
 from beacontower.metadata.client import BeaconTowerClient
-from beacontower.timeseries._api import _GRID_ORIGIN, _problem_detail
+from beacontower.timeseries._api import _GRID_ORIGIN, _LAST_PATH, _problem_detail
 
 _GET_PATH = "timeseries/get"
-_LAST_PATH = "timeseries/get/last"
 # The types timeseries/get/last tells apart: it reads any other as propertyReported.
 _GET_TYPES = ("telemetry", "propertyReported")
 # The longest span timeseries/get reads at once, and the longest window timeseries/query

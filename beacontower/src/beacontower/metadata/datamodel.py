@@ -5,6 +5,7 @@ Where each model comes from (see `client.BeaconTowerClient`):
     Provider               GET  providers/            get_providers / get_provider
     Organization           GET  organizations         get_organizations
     Asset                  GET  assets/               get_assets / get_asset
+    (desired properties)   PUT  assets/{id}/properties/desired  set_desired_properties
     Model                  GET  models/               get_models / get_model
     Interface (DTDL)       GET  models/{id}/dtdl       get_dtdl_model  (also Model.model_data)
     Relation               POST relations/find         find_relations
@@ -97,6 +98,11 @@ class Organization(BaseModel):
 _organization_list: TypeAdapter[list[Organization]] = TypeAdapter(list[Organization])
 
 
+def _empty_if_none(value: Any) -> Any:
+    """Return an empty list for null, which an asset without tags may carry."""
+    return [] if value is None else value
+
+
 class Asset(BaseModel):
     """A concrete asset (a device instance / twin), from GET assets/.
 
@@ -105,6 +111,10 @@ class Asset(BaseModel):
     link to assets. `authorization_context` is often null in samples. The endpoint
     is scoped to what the caller's token can see; pass find_relations output to
     get_assets to narrow further to a specific organization.
+
+    `tags` are the asset's tags as ``"key:value"`` strings, such as ``"site:north"``;
+    :meth:`tag` gives the value of one key, and ``get_assets(tags=[...])`` selects the
+    assets that carry given tags.
     """
 
     id: str
@@ -112,7 +122,16 @@ class Asset(BaseModel):
     display_name: str = Field(alias="displayName")
     description: str | None = None
     authorization_context: str | None = Field(default=None, alias="authorizationContext")
+    tags: Annotated[list[str], BeforeValidator(_empty_if_none)] = Field(default_factory=list)
     # binding_data: dict[str, list[str]] = Field(alias="bindingData")# noqa: ERA001
+
+    def tag(self, key: str) -> str | None:
+        """Return the value of the tag `key`: ``"north"`` for the tag ``"site:north"``.
+
+        The key is matched without regard to case. None when the asset has no such tag.
+        """
+        prefix = f"{key.lower()}:"
+        return next((tag[len(prefix) :] for tag in self.tags if tag.lower().startswith(prefix)), None)
 
 
 _asset_list: TypeAdapter[list[Asset]] = TypeAdapter(list[Asset])
