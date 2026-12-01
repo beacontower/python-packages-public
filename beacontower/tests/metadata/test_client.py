@@ -134,3 +134,111 @@ def test_verify_reaches_every_request(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(httpx, "get", get)
     BeaconTowerClient("http://gateway/api/v1/", "user", "pw", resolve_url=False, verify=False).check_auth()
     assert seen == [False, False]
+
+
+_ASSETS = [
+    {"id": "pump-1", "modelId": "dtmi:example:pump;1", "displayName": "Pump 1", "tags": ["site:north", "Line:A"]},
+    {"id": "pump-2", "modelId": "dtmi:example:pump;1", "displayName": "Pump 2", "tags": ["site:south", "line:A"]},
+    {"id": "valve-1", "modelId": "dtmi:example:valve;1", "displayName": "Valve 1", "tags": None},
+    {"id": "valve-2", "modelId": "dtmi:example:valve;1", "displayName": "Valve 2"},
+]
+
+
+def test_assets_carry_their_tags(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(httpx, "get", lambda *a, **k: _response(200, _ASSETS))
+    pump, _, valve, other = _client().get_assets()
+    assert pump.tags == ["site:north", "Line:A"]
+    assert (pump.tag("site"), pump.tag("line"), pump.tag("LINE"), pump.tag("floor")) == ("north", "A", "A", None)
+    assert valve.tags == [] and other.tags == []
+    assert valve.tag("site") is None
+
+
+def test_a_tag_value_may_hold_a_colon() -> None:
+    from beacontower.metadata.datamodel import Asset
+
+    asset = Asset.model_validate({"id": "a", "modelId": "m", "displayName": "A", "tags": ["url:https://example.com", "site"]})
+    assert asset.tag("url") == "https://example.com"
+    assert asset.tag("site") is None
+
+
+def test_assets_are_selected_by_tag(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(httpx, "get", lambda *a, **k: _response(200, _ASSETS))
+    client = _client()
+    assert [asset.id for asset in client.get_assets(tags=["site:north"])] == ["pump-1"]
+    assert [asset.id for asset in client.get_assets(tags="site:south")] == ["pump-2"]
+    assert [asset.id for asset in client.get_assets(tags=["site:south", "line:A"])] == ["pump-2"]
+    assert client.get_assets(tags=["site:north", "line:A"]) == []
+    assert len(client.get_assets(tags=[])) == 4
+
+
+def test_tags_select_within_an_organization(monkeypatch: pytest.MonkeyPatch) -> None:
+    from beacontower.metadata.datamodel import Relation
+
+    monkeypatch.setattr(httpx, "get", lambda *a, **k: _response(200, _ASSETS))
+    owned = [
+        Relation(subjectType="organization", subjectId="org", relation="owner", resourceType="asset", resourceId=asset_id)
+        for asset_id in ("pump-2", "valve-1")
+    ]
+    assert [asset.id for asset in _client().get_assets(owned)] == ["pump-2", "valve-1"]
+    assert [asset.id for asset in _client().get_assets(owned, tags=["line:A"])] == ["pump-2"]
+
+
+def _puts(monkeypatch: pytest.MonkeyPatch, status: int = 204) -> list[tuple[str, dict]]:
+    """Answer every PUT with `status`, and return the list the calls are recorded in."""
+    seen: list[tuple[str, dict]] = []
+
+    def put(url: str, **kwargs: object) -> httpx.Response:
+        seen.append((url, kwargs))
+        return httpx.Response(status, request=httpx.Request("PUT", url))
+
+    monkeypatch.setattr(httpx, "put", put)
+    return seen
+
+
+def test_desired_properties_are_put_on_the_asset(monkeypatch: pytest.MonkeyPatch) -> None:
+    seen = _puts(monkeypatch)
+    properties = {"setpoint": 21.5, "mode": "auto", "enabled": True, "schedule": {"start": "06:00", "days": ["mon", "tue"]}}
+    assert _client().set_desired_properties("pump-1", properties) is None
+    ((url, sent),) = seen
+    assert url == "http://gateway/api/v1/assets/pump-1/properties/desired"
+    assert sent["json"] == properties
+    assert sent["headers"] == {"Authorization": "Bearer test"}
+    assert sent["timeout"] == 60.0
+
+
+def test_a_desired_write_takes_the_longer_of_its_timeout_and_the_clients(monkeypatch: pytest.MonkeyPatch) -> None:
+    seen = _puts(monkeypatch)
+    for timeout in (5.0, 120.0):
+        client = BeaconTowerClient("http://gateway/api/v1/", "user", "pw", resolve_url=False, timeout=timeout)
+        client.header = {"Authorization": "Bearer test"}
+        client.set_desired_properties("pump-1", {"setpoint": 1})
+    _client().set_desired_properties("pump-1", {"setpoint": 1}, timeout=300)
+    assert [sent["timeout"] for _, sent in seen] == [60.0, 120.0, 300]
+
+
+def test_a_call_without_a_timeout_of_its_own_keeps_the_clients(monkeypatch: pytest.MonkeyPatch) -> None:
+    seen: list[object] = []
+
+    def get(*_: object, **kwargs: object) -> httpx.Response:
+        seen.append(kwargs.get("timeout"))
+        return _response(200, [])
+
+    monkeypatch.setattr(httpx, "get", get)
+    client = BeaconTowerClient("http://gateway/api/v1/", "user", "pw", resolve_url=False, timeout=7.0)
+    client.header = {"Authorization": "Bearer test"}
+    client.get_assets()
+    _client().get_assets()
+    assert seen == [7.0, None]
+
+
+def test_a_refused_desired_write_raises(monkeypatch: pytest.MonkeyPatch) -> None:
+    _puts(monkeypatch, status=404)
+    with pytest.raises(httpx.HTTPStatusError):
+        _client().set_desired_properties("unknown", {"setpoint": 1})
+
+
+def test_a_desired_write_names_at_least_one_property(monkeypatch: pytest.MonkeyPatch) -> None:
+    seen = _puts(monkeypatch)
+    with pytest.raises(ValueError, match="at least one property"):
+        _client().set_desired_properties("pump-1", {})
+    assert seen == []

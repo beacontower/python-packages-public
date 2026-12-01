@@ -3,7 +3,7 @@
 import re
 import ssl
 import warnings
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from typing import Any
 from urllib.parse import urlparse
 
@@ -85,6 +85,10 @@ class BeaconTowerClient:
     _enrollment_groups_suffix = "enrollment-groups"
     _providers_suffix = "providers/"
     _asset_suffix = "assets/"
+    _desired_properties_suffix = "/properties/desired"
+    # Seconds a write of desired properties may take: the API answers it once the asset's
+    # provider has taken the values.
+    _desired_properties_timeout = 60.0
     _model_suffix = "models/"
     _graph_start_nodes_suffix = "graph/trees/"
     _graph_node_suffix = "graph/nodes/"
@@ -152,10 +156,11 @@ class BeaconTowerClient:
         """
         # Looked up at each call (httpx.get, httpx.post, ...), so a test can replace one.
         send = getattr(httpx, method.lower())
-        response: httpx.Response = send(self.url + path, headers=self._get_headers(), **self._request_options, **kwargs)
+        options = {**self._request_options, **kwargs}  # a call's own option, such as its timeout, comes first
+        response: httpx.Response = send(self.url + path, headers=self._get_headers(), **options)
         if response.status_code == httpx.codes.UNAUTHORIZED and self._logged_in:
             self.header = None
-            response = send(self.url + path, headers=self._get_headers(), **self._request_options, **kwargs)
+            response = send(self.url + path, headers=self._get_headers(), **options)
         response.raise_for_status()
         return response
 
@@ -291,23 +296,48 @@ class BeaconTowerClient:
             )
         return list(collected.values())
 
-    def get_assets(self, org_objects: list[Relation] | None = None) -> list[Asset]:
-        """Get assets, optionally scoped to an organization.
+    def get_assets(self, org_objects: list[Relation] | None = None, *, tags: Sequence[str] | str | None = None) -> list[Asset]:
+        """Get assets, optionally scoped to an organization and selected by tag.
 
         Pass the relations from `find_relations` as `org_objects` to keep only the
         assets that organization can see (filtered client-side on object id, since
         the endpoint has no server-side filtering yet).
+
+        Pass `tags`, one ``"key:value"`` string or several, such as ``["site:north"]``, to
+        keep the assets that carry every one of them. Each asset's own tags are on
+        ``Asset.tags``.
         """
         res = self._get_json(self._asset_suffix)
         assets: list[Asset] = _asset_list.validate_python(res)
-        if org_objects is None:
-            return assets
-        allowed = {relation.resource_id for relation in org_objects}
-        return [asset for asset in assets if asset.id in allowed]
+        if org_objects is not None:
+            allowed = {relation.resource_id for relation in org_objects}
+            assets = [asset for asset in assets if asset.id in allowed]
+        if tags is not None:
+            wanted = {tags} if isinstance(tags, str) else set(tags)
+            assets = [asset for asset in assets if wanted <= set(asset.tags)]
+        return assets
 
     def get_asset(self, asset_id: str) -> Asset:
         """Get a specific asset by id."""
         return Asset.model_validate(self._get_json(self._asset_suffix + asset_id))
+
+    def set_desired_properties(self, asset_id: str, properties: Mapping[str, object], *, timeout: float | None = None) -> None:
+        """Write the desired values of an asset's properties, such as ``{"setpoint": 21.5}``.
+
+        `properties` maps the names of properties to the values wanted: numbers, strings,
+        booleans, or objects and lists, as the asset's model defines each. Beacon Tower
+        routes them to the asset's provider and answers once the provider has taken them,
+        so a call that returns has been delivered. A status that is not 2xx raises
+        ``httpx.HTTPStatusError``.
+
+        `timeout` is the seconds the call may take. Without it the call has 60 seconds,
+        or the client's own `timeout` when that is longer.
+        """
+        if not properties:
+            raise ValueError("give at least one property to write")
+        if timeout is None:
+            timeout = max(self._desired_properties_timeout, self._request_options.get("timeout") or 0.0)
+        self._send("PUT", f"{self._asset_suffix}{asset_id}{self._desired_properties_suffix}", json=dict(properties), timeout=timeout)
 
     def get_models(self, org_objects: list[Relation] | None = None) -> list[Model]:
         """Get models, optionally scoped to an organization.

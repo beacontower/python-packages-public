@@ -139,6 +139,52 @@ class TelemetryClient:
         value: float | int = self.source.get_latest_value(model_id, asset_id, timeseries_name, dt, default)
         return value
 
+    def _api_reader(self, method: str) -> ApiTelemetry:
+        """Return the timeseries API reader, which `method` reads through."""
+        from beacontower.timeseries._api import ApiTelemetry  # noqa: PLC0415
+
+        if not isinstance(self.source, ApiTelemetry):
+            raise NotImplementedError(f"{method} reads through the timeseries API; create the client with TelemetryClient.from_api")
+        return self.source
+
+    def get_latest_values(
+        self,
+        asset_ids: Sequence[str] | str,
+        timeseries_names: Sequence[str] | str,
+        types: Sequence[str] | str = ("telemetry", "propertyReported"),
+    ) -> pd.DataFrame:
+        """Return the newest reading of each signal or property of each asset, whatever its age.
+
+        One call reads several assets and several names, and values of every kind: numbers,
+        strings and booleans, and objects and lists as dicts and lists. The answer has one
+        row per asset and name that has a reading, in the order given, with the columns
+        `asset_id`, `timeseries_name`, `type`, `time` and `value`. `types` are the
+        timeseries types looked in, ``telemetry`` and ``propertyReported``; the newest
+        reading among them is the one returned. Read through the timeseries API
+        (:meth:`from_api`).
+        """
+        return self._api_reader("get_latest_values").get_latest_values(asset_ids, timeseries_names, types)
+
+    def get_rows(
+        self,
+        asset_ids: Sequence[str] | str,
+        timeseries_names: Sequence[str] | str,
+        dt_start: datetime,
+        dt_end: datetime | None = None,
+        types: Sequence[str] | str = ("telemetry",),
+    ) -> pd.DataFrame:
+        """Return every reading of the signals or properties of the assets in [dt_start, dt_end).
+
+        One call reads several assets and several names, and values of every kind: numbers,
+        strings and booleans, and objects and lists as dicts and lists. The answer has one
+        row per reading, oldest first, with the columns `asset_id`, `timeseries_name`,
+        `type`, `time` and `value`. `types` are the timeseries types read: ``telemetry``,
+        ``propertyReported`` (what an asset reports of a property) or ``propertyDesired``
+        (what was asked of it). `dt_end` is now when omitted, and the period may be of any
+        length. Read through the timeseries API (:meth:`from_api`).
+        """
+        return self._api_reader("get_rows").get_rows(asset_ids, timeseries_names, dt_start, dt_end, types)
+
     def dump_values(self, model_id: str, asset_id: str, dt_start: datetime, dt_end: datetime) -> pd.DataFrame:
         """Dump every reading of an asset in the period, as a long DataFrame, one row per reading.
 

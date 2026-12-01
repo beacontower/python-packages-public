@@ -1,7 +1,8 @@
 """Telemetry read through Beacon Tower's timeseries API (``POST timeseries/query``)."""
 
+import json
 import logging
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -18,7 +19,15 @@ logger = logging.getLogger(__name__)
 TimeWeightMethod = Literal["locf", "linear"]
 
 _QUERY_PATH = "timeseries/query"
+_LAST_PATH = "timeseries/get/last"
 _ALL_TYPES = ("telemetry", "propertyReported", "propertyDesired", "Forecast", "Rule")
+# The types timeseries/get/last reads.
+_LAST_TYPES = ("telemetry", "propertyReported")
+# The assets one request of get_latest_values or get_rows names.
+_ASSETS_PER_REQUEST = 50
+# The API reads a window of up to 366 days; get_rows reads a longer period in parts of this length.
+_ROWS_WINDOW = timedelta(days=365)
+_VALUE_COLUMNS = ["asset_id", "timeseries_name", "type", "time", "value"]
 # The API's limits on a page (its defaults; a deployment may set others).
 _MAX_PAGE_SIZE = 10_000
 _MAX_BINS_PAGE_SPAN = timedelta(days=1000)
@@ -48,6 +57,39 @@ def _iso_duration(size: timedelta) -> str:
 
 def _times(values: Sequence[str]) -> pd.DatetimeIndex:
     return pd.DatetimeIndex(pd.to_datetime(list(values), utc=True, format="ISO8601"))
+
+
+def _utc(dt: datetime) -> datetime:
+    """Return an instant in UTC; a time without a zone is UTC."""
+    return dt.replace(tzinfo=UTC) if dt.tzinfo is None else dt.astimezone(UTC)
+
+
+def _listed(values: Sequence[str] | str) -> list[str]:
+    """Return one name or several as a list."""
+    return [values] if isinstance(values, str) else list(values)
+
+
+def _chunks(values: list[str], size: int) -> Iterator[list[str]]:
+    for i in range(0, len(values), size):
+        yield values[i : i + size]
+
+
+def _decoded(value: Any) -> Any:
+    """Return a value as Python holds it: an object or a list that arrives as JSON text, decoded."""
+    if isinstance(value, str) and value[:1] in {"{", "["}:
+        try:
+            return json.loads(value)
+        except ValueError:
+            return value
+    return value
+
+
+def _values_frame(rows: list[dict[str, Any]]) -> pd.DataFrame:
+    """Make the frame get_latest_values and get_rows answer: one row per reading, `time` in UTC."""
+    res = pd.DataFrame(rows, columns=_VALUE_COLUMNS)
+    res["time"] = pd.to_datetime(res["time"], utc=True, format="ISO8601")
+    res["value"] = res["value"].astype(object)
+    return res
 
 
 class ApiTelemetry:
@@ -202,6 +244,102 @@ class ApiTelemetry:
         for column in ("time", "insertion_time"):
             res[column] = pd.to_datetime(res[column], utc=True, format="ISO8601")
         return res.sort_values(by="time", kind="stable").reset_index(drop=True)
+
+    def _post(self, path: str, body: dict[str, Any]) -> dict[str, Any]:
+        """Post a read to the API; a refusal raises ``RuntimeError`` with the API's reason."""
+        try:
+            answer: dict[str, Any] = self.client._post_json(path, json=body)  # noqa: SLF001
+        except httpx.HTTPStatusError as error:
+            detail = _problem_detail(error.response)
+            raise RuntimeError(f"the timeseries API refused the read of {path} ({error.response.status_code}): {detail}") from error
+        return answer
+
+    def get_latest_values(
+        self,
+        asset_ids: Sequence[str] | str,
+        timeseries_names: Sequence[str] | str,
+        types: Sequence[str] | str = _LAST_TYPES,
+    ) -> pd.DataFrame:
+        """Return the newest reading of each signal or property of each asset, whatever its age.
+
+        Values come as they are stored: numbers, strings and booleans, and objects and
+        lists as dicts and lists. One row per asset and name that has a reading, in the
+        order given, with the columns `asset_id`, `timeseries_name`, `type`, `time` and
+        `value`. `types` are the timeseries types looked in, ``telemetry`` and
+        ``propertyReported``; the newest reading among them is the one returned.
+        """
+        assets, names, kinds = _listed(asset_ids), _listed(timeseries_names), _listed(types)
+        if other := sorted(set(kinds) - set(_LAST_TYPES)):
+            raise ValueError(f"get_latest_values reads the types {', '.join(_LAST_TYPES)}; read {', '.join(other)} with get_rows")
+        newest: dict[tuple[str, str], dict[str, Any]] = {}
+        for chunk in _chunks(assets, _ASSETS_PER_REQUEST) if names and kinds else ():
+            timeseries = [{"name": name, "type": kind} for name in names for kind in kinds]
+            answer = self._post(_LAST_PATH, {"items": [{"assetId": asset, "timeseries": timeseries} for asset in chunk]})
+            for row in answer.get("items") or []:
+                name = row.get("timeseriesName") or row.get("name")
+                if row.get("timestamp") is None or row.get("value") is None or (row.get("componentId") or "") != (self.component_id or ""):
+                    continue
+                reading = {
+                    "asset_id": row.get("assetId"),
+                    "timeseries_name": name,
+                    "type": row.get("timeseriesType") or row.get("type"),
+                    "time": pd.to_datetime(row["timestamp"], utc=True),
+                    "value": _decoded(row["value"]),
+                }
+                held = newest.get((reading["asset_id"], name))
+                if held is None or reading["time"] > held["time"]:
+                    newest[reading["asset_id"], name] = reading
+        return _values_frame([newest[asset, name] for asset in assets for name in names if (asset, name) in newest])
+
+    def get_rows(
+        self,
+        asset_ids: Sequence[str] | str,
+        timeseries_names: Sequence[str] | str,
+        dt_start: datetime,
+        dt_end: datetime | None = None,
+        types: Sequence[str] | str = ("telemetry",),
+    ) -> pd.DataFrame:
+        """Return every reading of the signals or properties of the assets in [dt_start, dt_end).
+
+        Values come as they are stored: numbers, strings and booleans, and objects and
+        lists as dicts and lists. One row per reading, oldest first, with the columns
+        `asset_id`, `timeseries_name`, `type`, `time` and `value`. `types` are the
+        timeseries types read: ``telemetry``, ``propertyReported`` or ``propertyDesired``.
+        `dt_end` is now when omitted. A period of any length is read: the API takes up to
+        366 days in one query, and a longer period is read in consecutive parts.
+        """
+        assets, names, kinds = _listed(asset_ids), _listed(timeseries_names), _listed(types)
+        start, end = _utc(dt_start), datetime.now(UTC) if dt_end is None else _utc(dt_end)
+        if end < start:
+            raise ValueError(f"dt_end ({end.isoformat()}) is before dt_start ({start.isoformat()})")
+        rows: list[dict[str, Any]] = []
+        for chunk in _chunks(assets, _ASSETS_PER_REQUEST) if names and kinds else ():
+            window_start = start
+            while window_start < end:
+                window_end = min(end, window_start + _ROWS_WINDOW)
+                read: dict[str, Any] = {"signals": names, "types": kinds, "from": _iso(window_start), "to": _iso(window_end)}
+                if self.component_id is not None:
+                    read["componentId"] = self.component_id
+                body: dict[str, Any] = {"select": "rows", "assetScope": chunk, "read": read, "pageSize": _MAX_PAGE_SIZE}
+                while True:
+                    answer = self._post(_QUERY_PATH, body)
+                    rows.extend(
+                        {
+                            "asset_id": entry.get("assetId"),
+                            "timeseries_name": entry.get("name"),
+                            "type": entry.get("type"),
+                            "time": item["timestamp"],
+                            "value": _decoded(item.get("value")),
+                        }
+                        for entry in answer.get("rows") or []
+                        for item in entry.get("items") or []
+                    )
+                    token = answer.get("continuationToken")
+                    if not token:
+                        break
+                    body["continuationToken"] = token
+                window_start = window_end
+        return _values_frame(rows).sort_values(by="time", kind="stable").reset_index(drop=True)
 
     def get_time_weighted_average(  # noqa: PLR0913, PLR0917
         self,

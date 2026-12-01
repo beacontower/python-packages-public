@@ -16,7 +16,8 @@ python examples/login.py
 environment. `_common.py` holds the login and the search for a signal with readings, which
 the timeseries examples share.
 
-Every script reads only, apart from `api_provider_instance.py`. It makes an instance, reads
-it and removes it, and only when it is run with `--yes`. `from_postgres.py` also needs the
+Two scripts write, and only when they are run with `--yes`: `set_desired_property.py` sets
+the desired value of one property of the asset you name, and `api_provider_instance.py` makes
+an instance, reads it and removes it. Every other script reads. `from_postgres.py` also needs the
 database's address and login (`BEACONTOWER_PG_HOST`, `BEACONTOWER_PG_LOGIN`,
 `BEACONTOWER_PG_PASSWORD`) and `pip install "beacontower[postgres]"`.
