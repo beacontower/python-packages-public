@@ -68,9 +68,9 @@ class FakeTower:
             "providerData": {"state": "Enabled", "primaryKey": "secret", "secondaryKey": "secret"},
         }
         self.reported[instance_id] = reported or {}
+        self.desired[instance_id] = {key: value for key, value in settings.items() if key != "source"}
         if model_id:
             self.assets[instance_id] = {"id": instance_id, "modelId": model_id}
-            self.desired[instance_id] = {key: value for key, value in settings.items() if key != "source"}
 
     def add_status_device(self, sources: dict[str, Any], reported_at: str = "2026-11-22T08:00:00Z") -> None:
         self.add_instance("apiproviders-status", {"source": "status"})
@@ -115,6 +115,10 @@ class FakeTower:
             if rest is None and method == "DELETE":
                 del self.clients[instance_id]
                 return self._answer(method, url, 200, None)
+            if rest == "/desiredProperties":
+                if not client.get("provisioningData"):
+                    return self._answer(method, url, 409, {"title": "The provider client has not been provisioned"})
+                return self._answer(method, url, 200, self.desired.get(instance_id, {}))
             if rest == "/reportedProperties":
                 return self._answer(method, url, 200, self.reported.get(instance_id, {}))
             if rest == "/provision":

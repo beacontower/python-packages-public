@@ -289,8 +289,8 @@ providers.remove(weather.id)  # stops polling; the asset and its data stay unles
 
 An instance is a provider client provisioned with the tag `source`, plus an asset with the
 same id on the source's model, bound to the client. The source's settings are the asset's
-desired properties (`bt.get_desired_properties(instance.id)`); the tag only selects the
-source. The asset holds the data: read it like any asset's (`asset_id` and `model_id` are on
+desired properties, which the platform hands to the client (`instance.desired`); the tag
+only selects the source. The asset holds the data: read it like any asset's (`asset_id` and `model_id` are on
 the instance).
 
 | Method | Does |

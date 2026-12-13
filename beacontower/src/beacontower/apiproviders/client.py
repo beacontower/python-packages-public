@@ -204,7 +204,9 @@ class ApiProvidersClient:
         reported: dict[str, Any] = (self._get(self._client_path(instance_id, "/reportedProperties")) or {}) if provisioning else {}
         config = reported.get("config") if isinstance(reported.get("config"), dict) else None
         asset = self._get(f"assets/{instance_id}")
-        desired: dict[str, Any] = _object(self._get(f"assets/{instance_id}/properties/desired")) if asset else {}
+        # The client's own desired properties: what the provider reads, whichever asset they were
+        # written through (an asset on another model, or with another id, may be bound to it).
+        desired: dict[str, Any] = _object(self._get(self._client_path(instance_id, "/desiredProperties"))) if provisioning else {}
         settings = Source.from_properties(tags.get(SOURCE_TAG), desired)
         return Instance(
             id=instance_id,
