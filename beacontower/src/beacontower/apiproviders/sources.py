@@ -1,13 +1,15 @@
 """The sources of Beacon Tower's API provider, one class per source.
 
 An instance of a source is what one provider client fetches: weather at one position, day-ahead
-prices in one bidding zone, the Riksbank's exchange rates. Its settings become the client's device
-tags when it is provisioned, and the provider reads them from there.
+prices in one bidding zone, the Riksbank's exchange rates. Its settings are writable properties
+of the instance's asset: they are written as the asset's desired properties, and the provider
+reads them from there. The client's only device tag is ``source``, which selects the source;
+tags hold no settings.
 
 To add a source, subclass :class:`Source` with the source's `name`, `model_id` and `identity`, and
-declare its settings as fields; the class registers itself, and :meth:`Source.from_tags` reads
-instances of it from then on. Field names are the tags' names in snake_case (``history_days`` is
-the tag ``historyDays``).
+declare its settings as fields; the class registers itself, and :meth:`Source.from_properties`
+reads instances of it from then on. Field names are the properties' names in snake_case
+(``history_days`` is the property ``historyDays``).
 """
 
 from __future__ import annotations
@@ -24,11 +26,9 @@ if TYPE_CHECKING:
 #: The most history an instance can ask for, in days (``historyDays``).
 MAX_HISTORY_DAYS = 3660
 
-#: The device tag that names an instance's source.
+#: The device tag that names an instance's source. It selects the source and is the only tag
+#: the provider reads.
 SOURCE_TAG = "source"
-
-# Tags every device of the provider may carry that are not a source's settings.
-_PLATFORM_TAGS = frozenset({SOURCE_TAG, "parser"})
 
 _SOURCES: dict[str, type[Source]] = {}
 _VARIABLE = re.compile(r"^[a-z0-9_]+$")
@@ -42,8 +42,9 @@ class Source(BaseModel):
     poll (0 to 3660; the regular polls cover each source's recent past anyway). A subclass sets:
 
     * `name`: the device's ``source`` tag, such as ``openmeteo``;
-    * `model_id`: the DTDL model the instance's asset implements, one telemetry channel per signal;
-    * `identity`: the tags that tell two instances of the source apart. The provider locks them
+    * `model_id`: the DTDL model the instance's asset implements: one telemetry channel per
+      signal, and one writable property per setting;
+    * `identity`: the settings that tell two instances of the source apart. The provider locks them
       at the first successful poll; changing them afterwards has no effect, so an instance with
       other identity settings is a new instance.
     """
@@ -66,16 +67,23 @@ class Source(BaseModel):
             _SOURCES[cls.name] = cls
 
     def tags(self) -> dict[str, Any]:
-        """Return the device tags that provision this instance: ``source`` and every setting.
+        """Return the device tags that provision this instance: ``source`` alone.
+
+        The tag selects the source. The settings are not tags: see :meth:`properties`.
+        """
+        return {SOURCE_TAG: self.name}
+
+    def properties(self) -> dict[str, Any]:
+        """Return the settings as the desired properties written on the instance's asset.
 
         A setting without a value is left out, never sent as null.
         """
-        return {SOURCE_TAG: self.name, **self.model_dump(by_alias=True, exclude_none=True, mode="json")}
+        return self.model_dump(by_alias=True, exclude_none=True, mode="json")
 
     def identity_values(self) -> tuple[Any, ...]:
-        """Return the values of the identity tags, in the order of `identity`."""
-        tags = self.tags()
-        return tuple(tags.get(key) for key in self.identity)
+        """Return the values of the identity settings, in the order of `identity`."""
+        properties = self.properties()
+        return tuple(properties.get(key) for key in self.identity)
 
     def default_instance_id(self) -> str:
         """Return an id for an instance made without one: the source's name and its identity."""
@@ -89,14 +97,13 @@ class Source(BaseModel):
         """
 
     @staticmethod
-    def from_tags(tags: Mapping[str, Any]) -> Source | OtherSource:
-        """Read an instance's source from its device tags.
+    def from_properties(name: str | None, properties: Mapping[str, Any]) -> Source | OtherSource:
+        """Read an instance of the source `name` from its asset's desired properties.
 
-        A source this version of the package has no class for, or tags its class cannot read,
-        come back as an :class:`OtherSource` holding the tags as they are.
+        A source this version of the package has no class for, or properties its class cannot
+        read, come back as an :class:`OtherSource` holding the properties as they are.
         """
-        name = tags.get(SOURCE_TAG)
-        settings = {key: value for key, value in tags.items() if key not in _PLATFORM_TAGS}
+        settings = dict(properties)
         source_class = _SOURCES.get(name) if isinstance(name, str) else None
         if source_class is None:
             return OtherSource(source=str(name or ""), settings=settings)
@@ -110,7 +117,8 @@ class Source(BaseModel):
 class OtherSource(BaseModel):
     """A source this version of the package has no class for, or settings it cannot read.
 
-    `source` is the device's ``source`` tag and `settings` its other tags, as they are.
+    `source` is the device's ``source`` tag and `settings` its asset's desired properties,
+    as they are.
     """
 
     model_config = ConfigDict(frozen=True)
@@ -146,7 +154,7 @@ class OpenMeteo(Source):
     """
 
     name: ClassVar[str] = "openmeteo"
-    model_id: ClassVar[str] = "dtmi:apiproviders_openmeteo;1.1"
+    model_id: ClassVar[str] = "dtmi:apiproviders_openmeteo;1.2"
     identity: ClassVar[tuple[str, ...]] = ("latitude", "longitude")
 
     latitude: float = Field(ge=-90, le=90)
@@ -183,7 +191,7 @@ class Entsoe(Source):
     """
 
     name: ClassVar[str] = "entsoe"
-    model_id: ClassVar[str] = "dtmi:apiproviders_entsoe;1.1"
+    model_id: ClassVar[str] = "dtmi:apiproviders_entsoe;1.2"
     identity: ClassVar[tuple[str, ...]] = ("biddingZone", "dataType")
 
     bidding_zone: str
@@ -210,4 +218,4 @@ class Riksbank(Source):
     """
 
     name: ClassVar[str] = "riksbank"
-    model_id: ClassVar[str] = "dtmi:apiproviders_riksbank;1.1"
+    model_id: ClassVar[str] = "dtmi:apiproviders_riksbank;1.2"

@@ -15,7 +15,6 @@ if in_use:
     # Which tag to look up: the most common one here. With your own data you would name it,
     # as in bt.get_assets(tags=["site:north"]).
     tag = in_use.most_common(1)[0][0]
-    key = tag.split(":", 1)[0]
     print(f"\nThe first ten assets tagged {tag}:")
     for asset in bt.get_assets(tags=[tag])[:10]:
-        print(f"  {asset.id}  {asset.display_name}  {key} = {asset.tag(key)}")
+        print(f"  {asset.id}  {asset.display_name}")

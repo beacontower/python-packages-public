@@ -86,6 +86,7 @@ class BeaconTowerClient:
     _providers_suffix = "providers/"
     _asset_suffix = "assets/"
     _desired_properties_suffix = "/properties/desired"
+    _reported_properties_suffix = "/properties/reported"
     # Seconds a write of desired properties may take: the API answers it once the asset's
     # provider has taken the values.
     _desired_properties_timeout = 60.0
@@ -296,7 +297,13 @@ class BeaconTowerClient:
             )
         return list(collected.values())
 
-    def get_assets(self, org_objects: list[Relation] | None = None, *, tags: Sequence[str] | str | None = None) -> list[Asset]:
+    def get_assets(
+        self,
+        org_objects: list[Relation] | None = None,
+        *,
+        tags: Sequence[str] | str | None = None,
+        model: str | None = None,
+    ) -> list[Asset]:
         """Get assets, optionally scoped to an organization and selected by tag.
 
         Pass the relations from `find_relations` as `org_objects` to keep only the
@@ -304,8 +311,12 @@ class BeaconTowerClient:
         the endpoint has no server-side filtering yet).
 
         Pass `tags`, one ``"key:value"`` string or several, such as ``["site:north"]``, to
-        keep the assets that carry every one of them. Each asset's own tags are on
-        ``Asset.tags``.
+        keep the assets that carry every one of them. Tags are for selecting assets; what
+        an asset holds is in its properties (`get_reported_properties`).
+
+        Pass `model` to keep the assets of one model: a model id with its version,
+        ``"dtmi:example:pump;1.2"``, or without, ``"dtmi:example:pump"``, for the assets
+        on any version of it.
         """
         res = self._get_json(self._asset_suffix)
         assets: list[Asset] = _asset_list.validate_python(res)
@@ -315,11 +326,32 @@ class BeaconTowerClient:
         if tags is not None:
             wanted = {tags} if isinstance(tags, str) else set(tags)
             assets = [asset for asset in assets if wanted <= set(asset.tags)]
+        if model is not None:
+            assets = [asset for asset in assets if model in {asset.model_id, asset.model_name}]
         return assets
 
     def get_asset(self, asset_id: str) -> Asset:
         """Get a specific asset by id."""
         return Asset.model_validate(self._get_json(self._asset_suffix + asset_id))
+
+    def get_reported_properties(self, asset_id: str) -> dict[str, Any]:
+        """Return the current values of an asset's properties, by property name.
+
+        These are the values the asset has now: what its provider last reported, and for
+        the properties Beacon Tower keeps itself (MetaProperties) what was last set. A
+        value comes back as it is held, an object or a list included. A property that has
+        no value yet is absent.
+        """
+        return dict(self._get_json(f"{self._asset_suffix}{asset_id}{self._reported_properties_suffix}") or {})
+
+    def get_desired_properties(self, asset_id: str) -> dict[str, Any]:
+        """Return the values last asked of an asset's properties, by property name.
+
+        These are the values written with `set_desired_properties`. Compare them with
+        `get_reported_properties` to see what the asset has taken. A property nothing was
+        asked of is absent.
+        """
+        return dict(self._get_json(f"{self._asset_suffix}{asset_id}{self._desired_properties_suffix}") or {})
 
     def set_desired_properties(self, asset_id: str, properties: Mapping[str, object], *, timeout: float | None = None) -> None:
         """Write the desired values of an asset's properties, such as ``{"setpoint": 21.5}``.
