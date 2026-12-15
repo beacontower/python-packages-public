@@ -3,8 +3,8 @@
 An instance of a source is what one provider client fetches: weather at one position, day-ahead
 prices in one bidding zone, the Riksbank's exchange rates. Its settings are writable properties
 of the instance's asset: they are written as the asset's desired properties, and the provider
-reads them from there. The client's only device tag is ``source``, which selects the source;
-tags hold no settings.
+reads them from there. So is ``source``, the property that selects the source. The provider reads
+nothing from device tags.
 
 To add a source, subclass :class:`Source` with the source's `name`, `model_id` and `identity`, and
 declare its settings as fields; the class registers itself, and :meth:`Source.from_properties`
@@ -26,9 +26,9 @@ if TYPE_CHECKING:
 #: The most history an instance can ask for, in days (``historyDays``).
 MAX_HISTORY_DAYS = 3660
 
-#: The device tag that names an instance's source. It selects the source and is the only tag
-#: the provider reads.
-SOURCE_TAG = "source"
+#: The desired property that names an instance's source. It selects the source, and the asset's
+#: model needs it as a writable property, like every setting.
+SOURCE_PROPERTY = "source"
 
 _SOURCES: dict[str, type[Source]] = {}
 _VARIABLE = re.compile(r"^[a-z0-9_]+$")
@@ -41,7 +41,7 @@ class Source(BaseModel):
     Every source has `history_days`: how many days of history to fetch once, after the first
     poll (0 to 3660; the regular polls cover each source's recent past anyway). A subclass sets:
 
-    * `name`: the device's ``source`` tag, such as ``openmeteo``;
+    * `name`: the value of the ``source`` property, such as ``openmeteo``;
     * `model_id`: the DTDL model the instance's asset implements: one telemetry channel per
       signal, and one writable property per setting;
     * `identity`: the settings that tell two instances of the source apart. The provider locks them
@@ -66,19 +66,12 @@ class Source(BaseModel):
                 raise TypeError(f"a source named {cls.name!r} is already registered: {_SOURCES[cls.name].__name__}")
             _SOURCES[cls.name] = cls
 
-    def tags(self) -> dict[str, Any]:
-        """Return the device tags that provision this instance: ``source`` alone.
-
-        The tag selects the source. The settings are not tags: see :meth:`properties`.
-        """
-        return {SOURCE_TAG: self.name}
-
     def properties(self) -> dict[str, Any]:
-        """Return the settings as the desired properties written on the instance's asset.
+        """Return the desired properties written on the asset: ``source`` and the settings.
 
         A setting without a value is left out, never sent as null.
         """
-        return self.model_dump(by_alias=True, exclude_none=True, mode="json")
+        return {SOURCE_PROPERTY: self.name, **self.model_dump(by_alias=True, exclude_none=True, mode="json")}
 
     def identity_values(self) -> tuple[Any, ...]:
         """Return the values of the identity settings, in the order of `identity`."""
@@ -97,13 +90,14 @@ class Source(BaseModel):
         """
 
     @staticmethod
-    def from_properties(name: str | None, properties: Mapping[str, Any]) -> Source | OtherSource:
-        """Read an instance of the source `name` from its asset's desired properties.
+    def from_properties(properties: Mapping[str, Any]) -> Source | OtherSource:
+        """Read an instance from its desired properties; ``source`` among them names its source.
 
         A source this version of the package has no class for, or properties its class cannot
-        read, come back as an :class:`OtherSource` holding the properties as they are.
+        read, come back as an :class:`OtherSource` holding the settings as they are.
         """
         settings = dict(properties)
+        name = settings.pop(SOURCE_PROPERTY, None)
         source_class = _SOURCES.get(name) if isinstance(name, str) else None
         if source_class is None:
             return OtherSource(source=str(name or ""), settings=settings)
@@ -117,7 +111,7 @@ class Source(BaseModel):
 class OtherSource(BaseModel):
     """A source this version of the package has no class for, or settings it cannot read.
 
-    `source` is the device's ``source`` tag and `settings` its asset's desired properties,
+    `source` is the ``source`` property and `settings` the other desired properties,
     as they are.
     """
 

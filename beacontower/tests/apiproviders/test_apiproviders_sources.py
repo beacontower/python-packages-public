@@ -1,4 +1,4 @@
-"""The source classes: their tag and properties, ids, validation, and reading them back from desired properties."""
+"""The source classes: their properties, ids, validation, and reading them back from desired properties."""
 
 from typing import ClassVar
 
@@ -9,14 +9,15 @@ from beacontower.apiproviders import Entsoe, OpenMeteo, OtherSource, Riksbank, S
 from beacontower.apiproviders import sources as sources_module
 
 
-def test_the_only_tag_is_the_source() -> None:
-    assert OpenMeteo(latitude=55.605, longitude=13.0038, history_days=30).tags() == {"source": "openmeteo"}
-    assert Entsoe(bidding_zone="SE3").tags() == {"source": "entsoe"}
+def test_the_source_is_a_property_and_there_are_no_tags() -> None:
+    assert OpenMeteo(latitude=55.605, longitude=13.0038).properties()["source"] == "openmeteo"
+    assert Riksbank().properties() == {"source": "riksbank", "historyDays": 0}
+    assert not hasattr(Entsoe(bidding_zone="SE3"), "tags")
 
 
 def test_open_meteo_properties_leave_out_what_is_not_set() -> None:
     properties = OpenMeteo(latitude=55.605, longitude=13.0038, history_days=30).properties()
-    assert properties == {"historyDays": 30, "latitude": 55.605, "longitude": 13.0038}
+    assert properties == {"source": "openmeteo", "historyDays": 30, "latitude": 55.605, "longitude": 13.0038}
 
 
 def test_open_meteo_variables_are_a_list_property() -> None:
@@ -50,7 +51,12 @@ def test_default_ids_hold_no_dot() -> None:
 
 
 def test_entsoe_zone_is_upper_case_and_checked() -> None:
-    assert Entsoe(bidding_zone=" se3 ").properties() == {"historyDays": 0, "biddingZone": "SE3", "dataType": "dayAheadPrices"}
+    assert Entsoe(bidding_zone=" se3 ").properties() == {
+        "source": "entsoe",
+        "historyDays": 0,
+        "biddingZone": "SE3",
+        "dataType": "dayAheadPrices",
+    }
     with pytest.raises(ValidationError):
         Entsoe(bidding_zone="SE 3")
 
@@ -62,17 +68,17 @@ def test_identity_values_follow_the_identity_settings() -> None:
 
 
 def test_properties_are_read_back_into_the_source_class() -> None:
-    desired = {"latitude": 55.605, "longitude": 13.0038, "historyDays": 30, "somethingElse": 1}
-    assert Source.from_properties("openmeteo", desired) == OpenMeteo(latitude=55.605, longitude=13.0038, history_days=30)
+    desired = {"source": "openmeteo", "latitude": 55.605, "longitude": 13.0038, "historyDays": 30, "somethingElse": 1}
+    assert Source.from_properties(desired) == OpenMeteo(latitude=55.605, longitude=13.0038, history_days=30)
 
 
 def test_an_unknown_source_is_read_as_other_source() -> None:
-    read = Source.from_properties("nordpool", {"area": "SE3"})
+    read = Source.from_properties({"source": "nordpool", "area": "SE3"})
     assert read == OtherSource(source="nordpool", settings={"area": "SE3"})
 
 
 def test_properties_the_class_cannot_read_are_kept_as_they_are() -> None:
-    read = Source.from_properties("openmeteo", {"latitude": 200, "longitude": 13.0038})
+    read = Source.from_properties({"source": "openmeteo", "latitude": 200, "longitude": 13.0038})
     assert read == OtherSource(source="openmeteo", settings={"latitude": 200, "longitude": 13.0038})
 
 
@@ -87,10 +93,9 @@ def test_a_new_source_registers_itself() -> None:
     try:
         assert source_class("weatherstation") is Weatherstation
         assert "weatherstation" in source_classes()
-        read = Source.from_properties("weatherstation", {"stationId": "52350"})
+        read = Source.from_properties({"source": "weatherstation", "stationId": "52350"})
         assert read == Weatherstation(station_id="52350")
-        assert read.tags() == {"source": "weatherstation"}
-        assert read.properties() == {"historyDays": 0, "stationId": "52350"}
+        assert read.properties() == {"source": "weatherstation", "historyDays": 0, "stationId": "52350"}
     finally:
         sources_module._SOURCES.pop("weatherstation")
 

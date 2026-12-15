@@ -113,7 +113,7 @@ the assets of one model, on any version of it when the id is given without one:
 
 ```python
 north = bt.get_assets(tags=["site:north"])
-pumps = bt.get_assets(model="dtmi:example:pump")       # ;1.2 and ;1.3 alike
+pumps = bt.get_assets(model="dtmi:example:pump")  # ;1.2 and ;1.3 alike
 ```
 
 Both go together with the organization scope: `bt.get_assets(relations, tags=["site:north"])`.
@@ -126,7 +126,7 @@ What an asset holds is not in its tags but in its properties, next.
 an object or a list included:
 
 ```python
-bt.get_reported_properties("site-1")   # {'priceArea': 'SE4', 'timezone': 'Europe/Stockholm'}
+bt.get_reported_properties("site-1")  # {'priceArea': 'SE4', 'timezone': 'Europe/Stockholm'}
 bt.get_desired_properties("site-1")
 ```
 
@@ -287,10 +287,10 @@ for instance in providers.instances():
 providers.remove(weather.id)  # stops polling; the asset and its data stay unless delete_asset=True
 ```
 
-An instance is a provider client provisioned with the tag `source`, plus an asset with the
-same id on the source's model, bound to the client. The source's settings are the asset's
-desired properties, which the platform hands to the client (`instance.desired`); the tag
-only selects the source. The asset holds the data: read it like any asset's (`asset_id` and `model_id` are on
+An instance is a provider client, plus an asset with the same id on the source's model, bound
+to the client. The asset's desired properties hold `source`, which selects the source, and the
+source's settings; the platform hands them to the client (`instance.desired`). The provider
+reads nothing from tags. The asset holds the data: read it like any asset's (`asset_id` and `model_id` are on
 the instance).
 
 | Method | Does |
@@ -313,13 +313,14 @@ first successful poll; to change them, remove the instance and make another. The
 
 ### Adding a source
 
-Each source is a class. A new one subclasses `Source` with its name (the value of the tag
+Each source is a class. A new one subclasses `Source` with its name (the value of the property
 `source`), its model and the settings that identify an instance, and declares its settings as
 fields, named as the model's properties in snake_case. It registers itself: `instances()` reads it from then on, and `create` sends it.
 
 ```python
 from typing import ClassVar
 from beacontower.apiproviders import Source
+
 
 class Nordpool(Source):
     name: ClassVar[str] = "nordpool"

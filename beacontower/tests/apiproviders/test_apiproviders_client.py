@@ -28,7 +28,7 @@ OPEN_METEO_CHANNELS = ["temperature_2m", "precipitation", "wind_speed_10m"]
 
 def _model(model_id: str, channels: list[str], settings: list[str]) -> dict[str, Any]:
     contents: list[dict[str, Any]] = [{"@type": "Telemetry", "name": name, "schema": "double"} for name in channels]
-    contents += [{"@type": "Property", "name": name, "schema": "string", "writable": True} for name in [*settings, "historyDays"]]
+    contents += [{"@type": "Property", "name": name, "schema": "string", "writable": True} for name in ["source", *settings, "historyDays"]]
     return {"id": model_id, "modelData": [{"@id": model_id, "@type": "Interface", "contents": contents}]}
 
 
@@ -56,9 +56,8 @@ class FakeTower:
     def add_instance(
         self, instance_id: str, settings: dict[str, Any], reported: dict[str, Any] | None = None, model_id: str | None = None
     ) -> None:
-        """Add an instance as the platform holds it: ``source`` is its tag, the rest its asset's desired properties."""
-        tags = {key: value for key, value in settings.items() if key == "source"}
-        provisioning = {"timestamp": "2026-11-22T08:00:00Z", "templateId": "tpl-dp", "options": {"tags": tags}}
+        """Add an instance as the platform holds it: ``source`` and the settings are its desired properties."""
+        provisioning = {"timestamp": "2026-11-22T08:00:00Z", "templateId": "tpl-dp", "options": {}}
         self.clients[instance_id] = {
             "id": instance_id,
             "providerId": "apiproviders",
@@ -68,7 +67,7 @@ class FakeTower:
             "providerData": {"state": "Enabled", "primaryKey": "secret", "secondaryKey": "secret"},
         }
         self.reported[instance_id] = reported or {}
-        self.desired[instance_id] = {key: value for key, value in settings.items() if key != "source"}
+        self.desired[instance_id] = dict(settings)
         if model_id:
             self.assets[instance_id] = {"id": instance_id, "modelId": model_id}
 
@@ -118,10 +117,14 @@ class FakeTower:
             if rest == "/desiredProperties":
                 if not client.get("provisioningData"):
                     return self._answer(method, url, 409, {"title": "The provider client has not been provisioned"})
+                if method == "POST":
+                    self.desired.setdefault(instance_id, {}).update(body["desiredProperties"])
                 return self._answer(method, url, 200, self.desired.get(instance_id, {}))
             if rest == "/reportedProperties":
                 return self._answer(method, url, 200, self.reported.get(instance_id, {}))
             if rest == "/provision":
+                if "options" not in body:
+                    return self._answer(method, url, 400, {"errors": {"Options": ["The Options field is required."]}})
                 client["provisioningData"] = {"timestamp": "2026-11-22T08:00:00Z", **body}
                 return self._answer(method, url, 200, None)
             if rest == "/unprovision":
@@ -247,7 +250,8 @@ def test_the_status_device_is_made_once(tower: FakeTower, providers: ApiProvider
     providers.create_status_device()
 
     assert tower.writes().count(("POST", "providers/apiproviders/clients")) == 1
-    assert tower.clients["apiproviders-status"]["provisioningData"]["options"] == {"tags": {"source": "status"}}
+    assert tower.clients["apiproviders-status"]["provisioningData"]["options"] == {}
+    assert tower.desired["apiproviders-status"] == {"source": "status"}
     assert tower.clients["apiproviders-status"]["provisioningData"]["templateId"] == "tpl-dp"
 
 
@@ -340,12 +344,8 @@ def test_create_provisions_binds_then_writes_the_settings(tower: FakeTower, prov
         "modelId": "dtmi:apiproviders_openmeteo;1.2",
     }
     assert bodies["assets/openmeteo-55_6050n-13_0038e/bind"] == {"autobindRemoteInstanceIds": ["apiproviders::openmeteo-55_6050n-13_0038e"]}
-    assert bodies["providers/apiproviders/clients/openmeteo-55_6050n-13_0038e/provision"] == {
-        "templateId": "tpl-dp",
-        "options": {"tags": {"source": "openmeteo"}},
-    }
-    assert tower.desired[instance.id] == {"historyDays": 30, "latitude": 55.605, "longitude": 13.0038}
-    assert instance.tags == {"source": "openmeteo"}
+    assert bodies["providers/apiproviders/clients/openmeteo-55_6050n-13_0038e/provision"] == {"templateId": "tpl-dp", "options": {}}
+    assert tower.desired[instance.id] == {"source": "openmeteo", "historyDays": 30, "latitude": 55.605, "longitude": 13.0038}
     assert instance.settings == OpenMeteo(latitude=55.605, longitude=13.0038, history_days=30)
 
 
@@ -362,6 +362,17 @@ def test_a_failed_create_is_undone(tower: FakeTower, providers: ApiProvidersClie
     ]
     assert not tower.clients
     assert not tower.assets
+
+
+def test_create_refuses_a_model_without_the_source_property(tower: FakeTower, providers: ApiProvidersClient) -> None:
+    model = _model(Entsoe.model_id, ["dayAheadPrice"], ["biddingZone", "dataType"])
+    model["modelData"][0]["contents"] = [c for c in model["modelData"][0]["contents"] if c["name"] != "source"]
+    tower.models[Entsoe.model_id] = model
+
+    with pytest.raises(SourceNotAvailableError, match="no writable property for .*source"):
+        providers.create(Entsoe(bidding_zone="SE2"))
+
+    assert tower.writes() == []
 
 
 def test_create_refuses_a_model_without_the_settings_properties(tower: FakeTower, providers: ApiProvidersClient) -> None:
@@ -437,7 +448,7 @@ def test_ensure_finds_the_instance_at_the_position(tower: FakeTower, providers: 
 
 def test_ensure_compares_the_locked_position(tower: FakeTower, providers: ApiProvidersClient) -> None:
     _malmo(tower)
-    tower.clients["weather-malmo"]["provisioningData"]["options"]["tags"]["latitude"] = 57.7089  # changed after the lock
+    tower.desired["weather-malmo"]["latitude"] = 57.7089  # changed after the lock
     assert providers.ensure(OpenMeteo(latitude=55.605, longitude=13.0038)).id == "weather-malmo"
 
 

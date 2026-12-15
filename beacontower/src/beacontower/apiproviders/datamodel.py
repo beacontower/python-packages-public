@@ -112,8 +112,8 @@ class Instance(BaseModel):
 
     `settings` is what is asked of the instance, read from its asset's desired properties
     (`desired`) into its source's class (:class:`OtherSource` for a source this package does
-    not know). `tags` are the client's device tags: ``source``, which selects the source, and
-    no settings. `config` is the identity the provider locked at the first successful poll,
+    not know). `desired` also holds ``source``, the property that selects the source. `config`
+    is the identity the provider locked at the first successful poll,
     `config_error` why the instance is not polled, `config_mismatch` identity settings that
     were changed after the lock and are ignored. `reported`
     holds every reported property as the provider wrote it, such as Open-Meteo's ``grid``.
@@ -127,7 +127,6 @@ class Instance(BaseModel):
     source: str
     settings: Source | OtherSource
     desired: dict[str, Any] = Field(default_factory=dict)
-    tags: dict[str, Any] = Field(default_factory=dict)
     enabled: bool = True
     provisioned: bool = False
     provisioned_at: datetime | None = None

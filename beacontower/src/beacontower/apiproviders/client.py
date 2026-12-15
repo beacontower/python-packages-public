@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING, Any
 import httpx
 
 from beacontower.apiproviders.datamodel import History, Instance, LastPoll, ProviderStatus, SourceState, SourceStatus
-from beacontower.apiproviders.sources import SOURCE_TAG, Source, source_class, source_classes
+from beacontower.apiproviders.sources import SOURCE_PROPERTY, Source, source_class, source_classes
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -21,7 +21,7 @@ if TYPE_CHECKING:
 #: The API provider's id in the platform.
 PROVIDER_ID = "apiproviders"
 
-#: The provider client the provider reports every source's state to (device tag ``source: status``).
+#: The provider client the provider reports every source's state to (property ``source: status``).
 STATUS_DEVICE_ID = "apiproviders-status"
 
 _STATUS_SOURCE = "status"
@@ -77,10 +77,10 @@ class ApiProvidersClient:
         providers.status()                                   # which sources are enabled
         providers.ensure(OpenMeteo(latitude=55.605, longitude=13.0038))
 
-    An instance is a provider client, whose device tag ``source`` selects its source, and an
-    asset with the same id on the source's model, bound to the client: the asset holds the
-    data, and the source's settings are its desired properties. Tags hold no settings. Reading
-    the data is :class:`~beacontower.timeseries.TelemetryClient`'s job.
+    An instance is a provider client and an asset with the same id on the source's model, bound
+    to the client: the asset holds the data, and its desired properties hold ``source``, which
+    selects the source, and the source's settings. The provider reads nothing from device tags.
+    Reading the data is :class:`~beacontower.timeseries.TelemetryClient`'s job.
     """
 
     def __init__(self, client: BeaconTowerClient) -> None:
@@ -152,9 +152,9 @@ class ApiProvidersClient:
     def create_status_device(self, organization_id: str | None = None, template_id: str | None = None) -> None:
         """Make the provider's status device, once per environment; nothing happens when it exists.
 
-        It is a provider client with the device tag ``source: status`` and no asset; the provider
-        reports every source's state to it within a minute. `organization_id` and `template_id`
-        are found as for :meth:`create` when not given.
+        It is a provider client with the desired property ``source: status`` and no asset; the
+        provider reports every source's state to it within a minute. `organization_id` and
+        `template_id` are found as for :meth:`create` when not given.
         """
         if self._get(self._client_path(STATUS_DEVICE_ID)) is None:
             self._send(
@@ -162,11 +162,10 @@ class ApiProvidersClient:
                 f"providers/{PROVIDER_ID}/clients",
                 {"id": STATUS_DEVICE_ID, "displayName": "API providers status", "organizationId": organization_id or self._organization()},
             )
-        tags = {SOURCE_TAG: _STATUS_SOURCE}
+        self._send("POST", self._client_path(STATUS_DEVICE_ID, "/provision"), _provision(template_id or self._template()))
+        # It has no asset to write the property through, so it is written on the client itself.
         self._send(
-            "POST",
-            self._client_path(STATUS_DEVICE_ID, "/provision"),
-            {"templateId": template_id or self._template(), "options": {"tags": tags}},
+            "POST", self._client_path(STATUS_DEVICE_ID, "/desiredProperties"), {"desiredProperties": {SOURCE_PROPERTY: _STATUS_SOURCE}}
         )
 
     # -- instances --------------------------------------------------------------------------------
@@ -198,23 +197,21 @@ class ApiProvidersClient:
         if client is None:
             return None
         provisioning = client.get("provisioningData") or {}
-        tags: dict[str, Any] = (provisioning.get("options") or {}).get("tags") or {}
-        if tags.get(SOURCE_TAG) == _STATUS_SOURCE:
+        # The client's own desired properties: what the provider reads, whichever asset they were
+        # written through (an asset on another model, or with another id, may be bound to it).
+        desired: dict[str, Any] = _object(self._get(self._client_path(instance_id, "/desiredProperties"))) if provisioning else {}
+        if desired.get(SOURCE_PROPERTY) == _STATUS_SOURCE:
             return None
         reported: dict[str, Any] = (self._get(self._client_path(instance_id, "/reportedProperties")) or {}) if provisioning else {}
         config = reported.get("config") if isinstance(reported.get("config"), dict) else None
         asset = self._get(f"assets/{instance_id}")
-        # The client's own desired properties: what the provider reads, whichever asset they were
-        # written through (an asset on another model, or with another id, may be bound to it).
-        desired: dict[str, Any] = _object(self._get(self._client_path(instance_id, "/desiredProperties"))) if provisioning else {}
-        settings = Source.from_properties(tags.get(SOURCE_TAG), desired)
+        settings = Source.from_properties(desired)
         return Instance(
             id=instance_id,
             display_name=client.get("displayName") or instance_id,
-            source=str((config or {}).get(SOURCE_TAG) or tags.get(SOURCE_TAG) or ""),
+            source=str((config or {}).get(SOURCE_PROPERTY) or desired.get(SOURCE_PROPERTY) or ""),
             settings=settings,
             desired=desired,
-            tags=tags,
             enabled=bool(client.get("enabled", True)),
             provisioned=bool(provisioning),
             provisioned_at=provisioning.get("timestamp"),
@@ -258,9 +255,9 @@ class ApiProvidersClient:
     ) -> Instance:
         """Make an instance of `source` and return it.
 
-        The provider client, provisioned with the tag ``source``; then the asset (same id, the
-        source's model) and its binding to the client; and last the source's settings, written
-        as the asset's desired properties. The provider polls within a minute of the settings,
+        The provider client, provisioned; then the asset (same id, the source's model) and its
+        binding to the client; and last ``source`` and the source's settings, written as the
+        asset's desired properties. The provider polls within a minute of the settings,
         and not before them, so no points arrive before the binding. When a step fails, the
         steps done are undone.
 
@@ -292,9 +289,7 @@ class ApiProvidersClient:
             made.append(("DELETE", self._client_path(instance_id)))
             # Before the binding: binding an asset with writable properties asks the provider for
             # the client's desired properties, which a client that is not provisioned cannot answer.
-            self._send(
-                "POST", self._client_path(instance_id, "/provision"), {"templateId": template_id, "options": {"tags": source.tags()}}
-            )
+            self._send("POST", self._client_path(instance_id, "/provision"), _provision(template_id))
             made.append(("POST", self._client_path(instance_id, "/unprovision")))
             asset = {"id": instance_id, "displayName": display_name, "organizationId": organization_id, "modelId": source.model_id}
             self._send("POST", "assets", asset)
@@ -398,7 +393,7 @@ class ApiProvidersClient:
         if missing := sorted(set(source.properties()) - _writable(model)):
             raise SourceNotAvailableError(
                 f"the model {source.model_id} has no writable property for {missing}: "
-                "the settings of an instance are written as its asset's desired properties"
+                "the source and settings of an instance are written as its asset's desired properties"
             )
         report = self._get(self._client_path(STATUS_DEVICE_ID, "/reportedProperties")) or {}
         state = ((report.get("sources") or {}).get(source.name) or {}).get("state")
@@ -440,6 +435,11 @@ def _channels(model: Mapping[str, Any]) -> set[str]:
             if "Telemetry" in ([types] if isinstance(types, str) else types or []):
                 names.add(content.get("name"))
     return names
+
+
+def _provision(template_id: str) -> dict[str, Any]:
+    """Return the body that provisions a client: the platform requires `options`; no tag is set."""
+    return {"templateId": template_id, "options": {}}
 
 
 def _writable(model: Mapping[str, Any]) -> set[str]:
