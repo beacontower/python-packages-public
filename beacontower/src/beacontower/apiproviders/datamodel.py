@@ -110,10 +110,12 @@ class History(_Reported):
 class Instance(BaseModel):
     """One instance of an API provider: a provider client, and the asset that holds its data.
 
-    `settings` is what the instance was provisioned with, read into its source's class
-    (:class:`OtherSource` for a source this package does not know). `config` is the identity
-    the provider locked at the first successful poll, `config_error` why the instance is not
-    polled, `config_mismatch` tags that were changed after the lock and are ignored. `reported`
+    `settings` is what is asked of the instance, read from its asset's desired properties
+    (`desired`) into its source's class (:class:`OtherSource` for a source this package does
+    not know). `desired` also holds ``source``, the property that selects the source. `config`
+    is the identity the provider locked at the first successful poll,
+    `config_error` why the instance is not polled, `config_mismatch` identity settings that
+    were changed after the lock and are ignored. `reported`
     holds every reported property as the provider wrote it, such as Open-Meteo's ``grid``.
 
     `enabled` is the platform's flag for the client. The provider does not act on it: an
@@ -124,7 +126,7 @@ class Instance(BaseModel):
     display_name: str
     source: str
     settings: Source | OtherSource
-    tags: dict[str, Any] = Field(default_factory=dict)
+    desired: dict[str, Any] = Field(default_factory=dict)
     enabled: bool = True
     provisioned: bool = False
     provisioned_at: datetime | None = None

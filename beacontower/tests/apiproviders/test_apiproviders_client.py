@@ -26,8 +26,9 @@ BASE = "http://gateway/api/v1/"
 OPEN_METEO_CHANNELS = ["temperature_2m", "precipitation", "wind_speed_10m"]
 
 
-def _model(model_id: str, channels: list[str]) -> dict[str, Any]:
-    contents = [{"@type": "Telemetry", "name": name, "schema": "double"} for name in channels]
+def _model(model_id: str, channels: list[str], settings: list[str]) -> dict[str, Any]:
+    contents: list[dict[str, Any]] = [{"@type": "Telemetry", "name": name, "schema": "double"} for name in channels]
+    contents += [{"@type": "Property", "name": name, "schema": "string", "writable": True} for name in ["source", *settings, "historyDays"]]
     return {"id": model_id, "modelData": [{"@id": model_id, "@type": "Interface", "contents": contents}]}
 
 
@@ -42,19 +43,21 @@ class FakeTower:
             {"id": "tpl-dp", "displayName": "API providers", "enabled": True, "tags": {"providerType": ["sdk"]}},
         ]
         self.models = {
-            OpenMeteo.model_id: _model(OpenMeteo.model_id, OPEN_METEO_CHANNELS),
-            Entsoe.model_id: _model(Entsoe.model_id, ["dayAheadPrice"]),
+            OpenMeteo.model_id: _model(OpenMeteo.model_id, OPEN_METEO_CHANNELS, ["latitude", "longitude", "variables"]),
+            Entsoe.model_id: _model(Entsoe.model_id, ["dayAheadPrice"], ["biddingZone", "dataType"]),
         }
         self.clients: dict[str, dict[str, Any]] = {}
         self.reported: dict[str, dict[str, Any]] = {}
         self.assets: dict[str, dict[str, Any]] = {}
+        self.desired: dict[str, dict[str, Any]] = {}
         self.calls: list[tuple[str, str, Any]] = []
         self.failing: set[tuple[str, str]] = set()
 
     def add_instance(
-        self, instance_id: str, tags: dict[str, Any], reported: dict[str, Any] | None = None, model_id: str | None = None
+        self, instance_id: str, settings: dict[str, Any], reported: dict[str, Any] | None = None, model_id: str | None = None
     ) -> None:
-        provisioning = {"timestamp": "2026-11-22T08:00:00Z", "templateId": "tpl-dp", "options": {"tags": tags}}
+        """Add an instance as the platform holds it: ``source`` and the settings are its desired properties."""
+        provisioning = {"timestamp": "2026-11-22T08:00:00Z", "templateId": "tpl-dp", "options": {}}
         self.clients[instance_id] = {
             "id": instance_id,
             "providerId": "apiproviders",
@@ -64,6 +67,7 @@ class FakeTower:
             "providerData": {"state": "Enabled", "primaryKey": "secret", "secondaryKey": "secret"},
         }
         self.reported[instance_id] = reported or {}
+        self.desired[instance_id] = dict(settings)
         if model_id:
             self.assets[instance_id] = {"id": instance_id, "modelId": model_id}
 
@@ -110,9 +114,17 @@ class FakeTower:
             if rest is None and method == "DELETE":
                 del self.clients[instance_id]
                 return self._answer(method, url, 200, None)
+            if rest == "/desiredProperties":
+                if not client.get("provisioningData"):
+                    return self._answer(method, url, 409, {"title": "The provider client has not been provisioned"})
+                if method == "POST":
+                    self.desired.setdefault(instance_id, {}).update(body["desiredProperties"])
+                return self._answer(method, url, 200, self.desired.get(instance_id, {}))
             if rest == "/reportedProperties":
                 return self._answer(method, url, 200, self.reported.get(instance_id, {}))
             if rest == "/provision":
+                if "options" not in body:
+                    return self._answer(method, url, 400, {"errors": {"Options": ["The Options field is required."]}})
                 client["provisioningData"] = {"timestamp": "2026-11-22T08:00:00Z", **body}
                 return self._answer(method, url, 200, None)
             if rest == "/unprovision":
@@ -121,15 +133,26 @@ class FakeTower:
         if path == "assets" and method == "POST":
             self.assets[body["id"]] = dict(body)
             return self._answer(method, url, 201, body)
+        if match := re.fullmatch(r"assets/([^/]+)/properties/desired", path):
+            asset_id = match.group(1)
+            if asset_id not in self.assets:
+                return self._answer(method, url, 404, None)
+            if method == "PUT":
+                self.desired.setdefault(asset_id, {}).update(body)
+                return self._answer(method, url, 204, None)
+            return self._answer(method, url, 200, self.desired.get(asset_id, {}))
         if match := re.fullmatch(r"assets/([^/]+)(/bind)?", path):
             asset_id, bind = match.groups()
             if asset_id not in self.assets:
                 return self._answer(method, url, 404, None)
             if bind:
+                if not (self.clients.get(asset_id) or {}).get("provisioningData"):
+                    return self._answer(method, url, 500, {"title": "the client is not provisioned"})
                 self.assets[asset_id]["bindingData"] = body
                 return self._answer(method, url, 200, {"endpointBindResults": []})
             if method == "DELETE":
                 del self.assets[asset_id]
+                self.desired.pop(asset_id, None)
                 return self._answer(method, url, 204, None)
             return self._answer(method, url, 200, self.assets[asset_id])
         return self._answer(method, url, 404, None)
@@ -204,7 +227,7 @@ def test_a_source_the_package_does_not_know_is_listed(tower: FakeTower, provider
     nordpool = providers.status().source("nordpool")
     assert nordpool.state is SourceState.ENABLED
     assert not nordpool.supported
-    assert nordpool.model_id == "dtmi:apiproviders_nordpool;1.1"
+    assert nordpool.model_id == "dtmi:apiproviders_nordpool;1.2"
 
 
 def test_without_a_status_device_the_states_are_unknown(providers: ApiProvidersClient) -> None:
@@ -227,7 +250,8 @@ def test_the_status_device_is_made_once(tower: FakeTower, providers: ApiProvider
     providers.create_status_device()
 
     assert tower.writes().count(("POST", "providers/apiproviders/clients")) == 1
-    assert tower.clients["apiproviders-status"]["provisioningData"]["options"] == {"tags": {"source": "status"}}
+    assert tower.clients["apiproviders-status"]["provisioningData"]["options"] == {}
+    assert tower.desired["apiproviders-status"] == {"source": "status"}
     assert tower.clients["apiproviders-status"]["provisioningData"]["templateId"] == "tpl-dp"
 
 
@@ -282,7 +306,12 @@ def test_instances_of_one_source(tower: FakeTower, providers: ApiProvidersClient
 
 
 def test_an_instance_of_an_unknown_source(tower: FakeTower, providers: ApiProvidersClient) -> None:
-    tower.add_instance("x", {"source": "nordpool", "area": "SE3"}, {"configError": "source must be one of: entsoe, openmeteo, riksbank"})
+    tower.add_instance(
+        "x",
+        {"source": "nordpool", "area": "SE3"},
+        {"configError": "source must be one of: entsoe, openmeteo, riksbank"},
+        model_id="dtmi:apiproviders_nordpool;1.2",
+    )
     instance = providers.get("x")
     assert instance.settings == OtherSource(source="nordpool", settings={"area": "SE3"})
     assert instance.health == "configError"
@@ -296,40 +325,63 @@ def test_get_an_instance_that_does_not_exist(providers: ApiProvidersClient) -> N
 # -- create ------------------------------------------------------------------------------------------
 
 
-def test_create_makes_client_asset_binding_then_provisions(tower: FakeTower, providers: ApiProvidersClient) -> None:
+def test_create_provisions_binds_then_writes_the_settings(tower: FakeTower, providers: ApiProvidersClient) -> None:
     instance = providers.create(OpenMeteo(latitude=55.605, longitude=13.0038, history_days=30))
 
     assert instance.id == "openmeteo-55_6050n-13_0038e"
     assert tower.writes() == [
         ("POST", "providers/apiproviders/clients"),
+        ("POST", "providers/apiproviders/clients/openmeteo-55_6050n-13_0038e/provision"),
         ("POST", "assets"),
         ("POST", "assets/openmeteo-55_6050n-13_0038e/bind"),
-        ("POST", "providers/apiproviders/clients/openmeteo-55_6050n-13_0038e/provision"),
+        ("PUT", "assets/openmeteo-55_6050n-13_0038e/properties/desired"),
     ]
     bodies = {p: b for m, p, b in tower.calls if m == "POST"}
     assert bodies["assets"] == {
         "id": "openmeteo-55_6050n-13_0038e",
         "displayName": "openmeteo-55_6050n-13_0038e",
         "organizationId": "org-1",
-        "modelId": "dtmi:apiproviders_openmeteo;1.1",
+        "modelId": "dtmi:apiproviders_openmeteo;1.2",
     }
     assert bodies["assets/openmeteo-55_6050n-13_0038e/bind"] == {"autobindRemoteInstanceIds": ["apiproviders::openmeteo-55_6050n-13_0038e"]}
-    assert bodies["providers/apiproviders/clients/openmeteo-55_6050n-13_0038e/provision"] == {
-        "templateId": "tpl-dp",
-        "options": {"tags": {"source": "openmeteo", "historyDays": 30, "latitude": 55.605, "longitude": 13.0038}},
-    }
+    assert bodies["providers/apiproviders/clients/openmeteo-55_6050n-13_0038e/provision"] == {"templateId": "tpl-dp", "options": {}}
+    assert tower.desired[instance.id] == {"source": "openmeteo", "historyDays": 30, "latitude": 55.605, "longitude": 13.0038}
     assert instance.settings == OpenMeteo(latitude=55.605, longitude=13.0038, history_days=30)
 
 
 def test_a_failed_create_is_undone(tower: FakeTower, providers: ApiProvidersClient) -> None:
-    tower.failing.add(("POST", "providers/apiproviders/clients/prices-se2/provision"))
+    tower.failing.add(("PUT", "assets/prices-se2/properties/desired"))
 
     with pytest.raises(httpx.HTTPStatusError):
         providers.create(Entsoe(bidding_zone="SE2"), instance_id="prices-se2")
 
-    assert tower.writes()[-2:] == [("DELETE", "assets/prices-se2"), ("DELETE", "providers/apiproviders/clients/prices-se2")]
+    assert tower.writes()[-3:] == [
+        ("DELETE", "assets/prices-se2"),
+        ("POST", "providers/apiproviders/clients/prices-se2/unprovision"),
+        ("DELETE", "providers/apiproviders/clients/prices-se2"),
+    ]
     assert not tower.clients
     assert not tower.assets
+
+
+def test_create_refuses_a_model_without_the_source_property(tower: FakeTower, providers: ApiProvidersClient) -> None:
+    model = _model(Entsoe.model_id, ["dayAheadPrice"], ["biddingZone", "dataType"])
+    model["modelData"][0]["contents"] = [c for c in model["modelData"][0]["contents"] if c["name"] != "source"]
+    tower.models[Entsoe.model_id] = model
+
+    with pytest.raises(SourceNotAvailableError, match="no writable property for .*source"):
+        providers.create(Entsoe(bidding_zone="SE2"))
+
+    assert tower.writes() == []
+
+
+def test_create_refuses_a_model_without_the_settings_properties(tower: FakeTower, providers: ApiProvidersClient) -> None:
+    tower.models[Entsoe.model_id] = _model(Entsoe.model_id, ["dayAheadPrice"], [])
+
+    with pytest.raises(SourceNotAvailableError, match="no writable property for .*biddingZone"):
+        providers.create(Entsoe(bidding_zone="SE2"))
+
+    assert tower.writes() == []
 
 
 def test_create_refuses_an_existing_id(tower: FakeTower, providers: ApiProvidersClient) -> None:
@@ -396,7 +448,7 @@ def test_ensure_finds_the_instance_at_the_position(tower: FakeTower, providers: 
 
 def test_ensure_compares_the_locked_position(tower: FakeTower, providers: ApiProvidersClient) -> None:
     _malmo(tower)
-    tower.clients["weather-malmo"]["provisioningData"]["options"]["tags"]["latitude"] = 57.7089  # changed after the lock
+    tower.desired["weather-malmo"]["latitude"] = 57.7089  # changed after the lock
     assert providers.ensure(OpenMeteo(latitude=55.605, longitude=13.0038)).id == "weather-malmo"
 
 
@@ -451,10 +503,26 @@ def test_wait_returns_after_the_first_success(tower: FakeTower, providers: ApiPr
     assert sleeps == [5.0]
 
 
-def test_wait_raises_the_reported_config_error(tower: FakeTower, providers: ApiProvidersClient) -> None:
+def test_wait_raises_a_config_error_that_stands(tower: FakeTower, providers: ApiProvidersClient, monkeypatch: pytest.MonkeyPatch) -> None:
     tower.add_instance("w", {"source": "entsoe", "biddingZone": "XX"}, {"configError": "biddingZone XX is not a known bidding zone"})
+    monkeypatch.setattr(client_module.time, "sleep", lambda _: None)
+    clock = iter([0.0, 10.0, 10.0, 10.0, 60.0, 60.0, 131.0])
+    monkeypatch.setattr(client_module.time, "monotonic", lambda: next(clock))
     with pytest.raises(InstanceConfigError, match="XX is not a known bidding zone"):
         providers.wait_for_first_poll("w")
+
+
+def test_wait_lets_an_error_from_before_the_settings_pass(
+    tower: FakeTower, providers: ApiProvidersClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The provider looked at the client between its provisioning and the settings being written.
+    tower.add_instance("w", {"source": "entsoe", "biddingZone": "SE4"}, {"configError": "biddingZone must be one of SE1, SE2"})
+
+    def sleep(_: float) -> None:
+        tower.reported["w"] = {"lastSuccessAt": "2026-11-22T08:01:00Z", "lastPoll": {"at": "2026-11-22T08:01:00Z", "outcome": "succeeded"}}
+
+    monkeypatch.setattr(client_module.time, "sleep", sleep)
+    assert providers.wait_for_first_poll("w").last_success_at is not None
 
 
 def test_wait_times_out_with_the_last_error(tower: FakeTower, providers: ApiProvidersClient, monkeypatch: pytest.MonkeyPatch) -> None:

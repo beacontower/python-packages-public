@@ -112,9 +112,9 @@ class Asset(BaseModel):
     is scoped to what the caller's token can see; pass find_relations output to
     get_assets to narrow further to a specific organization.
 
-    `tags` are the asset's tags as ``"key:value"`` strings, such as ``"site:north"``;
-    :meth:`tag` gives the value of one key, and ``get_assets(tags=[...])`` selects the
-    assets that carry given tags.
+    `tags` are the asset's tags as ``"key:value"`` strings, such as ``"site:north"``. They
+    are for selecting assets (``get_assets(tags=[...])``), not for holding values: what an
+    asset holds is in its properties. `model_name` is the model id without its version.
     """
 
     id: str
@@ -125,13 +125,10 @@ class Asset(BaseModel):
     tags: Annotated[list[str], BeforeValidator(_empty_if_none)] = Field(default_factory=list)
     # binding_data: dict[str, list[str]] = Field(alias="bindingData")# noqa: ERA001
 
-    def tag(self, key: str) -> str | None:
-        """Return the value of the tag `key`: ``"north"`` for the tag ``"site:north"``.
-
-        The key is matched without regard to case. None when the asset has no such tag.
-        """
-        prefix = f"{key.lower()}:"
-        return next((tag[len(prefix) :] for tag in self.tags if tag.lower().startswith(prefix)), None)
+    @property
+    def model_name(self) -> str:
+        """Return the model id without its version, ``dtmi:example:pump`` for ``...:pump;1.2``."""
+        return self.model_id.split(";", 1)[0]
 
 
 _asset_list: TypeAdapter[list[Asset]] = TypeAdapter(list[Asset])

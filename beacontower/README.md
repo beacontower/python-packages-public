@@ -105,20 +105,30 @@ from it. The API's own address (`https://<host>/api/v1`) works as well; pass `re
 to have any address used exactly as given. For a deployment signed by its own
 certificate authority, pass `verify="<path to its CA bundle>"`.
 
-### Tags
+### Tags and models
 
-Each asset carries its tags as `"key:value"` strings, and `get_assets(tags=[...])` selects
-the assets that carry every tag given:
+Tags are for selecting assets. Each asset carries its tags as `"key:value"` strings, and
+`get_assets(tags=[...])` selects the assets that carry every tag given. `model=` selects
+the assets of one model, on any version of it when the id is given without one:
 
 ```python
 north = bt.get_assets(tags=["site:north"])
-for asset in north:
-    print(asset.id, asset.tags, asset.tag("line"))  # pump-1 ['site:north', 'line:A'] A
+pumps = bt.get_assets(model="dtmi:example:pump")  # ;1.2 and ;1.3 alike
 ```
 
-`tags` goes together with the organization scope: `bt.get_assets(relations, tags=["site:north"])`.
+Both go together with the organization scope: `bt.get_assets(relations, tags=["site:north"])`.
+What an asset holds is not in its tags but in its properties, next.
 
-### Desired properties
+### Properties
+
+`get_reported_properties` gives the values an asset's properties have now, by name, and
+`get_desired_properties` the values last asked of them. A value comes back as it is held,
+an object or a list included:
+
+```python
+bt.get_reported_properties("site-1")  # {'priceArea': 'SE4', 'timezone': 'Europe/Stockholm'}
+bt.get_desired_properties("site-1")
+```
 
 `set_desired_properties` writes the values wanted of an asset's properties: numbers,
 strings, booleans, or objects and lists, as the asset's model defines each.
@@ -130,7 +140,8 @@ bt.set_desired_properties("pump-1", {"setpoint": 21.5, "mode": "auto"})
 Beacon Tower routes the values to the asset's provider and answers once the provider has
 taken them, so a call that returns has been delivered. The call has 60 seconds for that,
 or the client's own `timeout` when that is longer; `timeout=` on the call sets another.
-What was asked is read back with `get_rows(..., types=["propertyDesired"])`, below.
+What was asked is read back with `get_desired_properties`; how a property's desired and
+reported values changed over time is in the timeseries, as `get_rows(..., types=["propertyDesired"])`, below.
 
 ## Timeseries
 
@@ -276,47 +287,51 @@ for instance in providers.instances():
 providers.remove(weather.id)  # stops polling; the asset and its data stay unless delete_asset=True
 ```
 
-An instance is a provider client provisioned with the source's settings, plus an asset with
-the same id on the source's model, bound to the client's signals. The asset holds the data:
-read it like any asset's (`asset_id` and `model_id` are on the instance).
+An instance is a provider client, plus an asset with the same id on the source's model, bound
+to the client. The asset's desired properties hold `source`, which selects the source, and the
+source's settings; the platform hands them to the client (`instance.desired`). The provider
+reads nothing from tags. The asset holds the data: read it like any asset's (`asset_id` and `model_id` are on
+the instance).
 
 | Method | Does |
 |---|---|
 | `status()` | whether the provider is registered and reporting, and per source its state (`enabled`, `disabled`, `invalid`, or `unknown` without a status device), what it polls, its instances by health, and whether the platform has its model |
 | `instances(source=None)` | every instance, or one source's, with its settings, locked identity, `config_error`, last poll, history and units |
 | `get(id)`, `find(source)` | one instance, by id or by its identity settings (an Open-Meteo position, an ENTSO-E zone) |
-| `create(source, ...)` | the client, the asset, the binding, then the provisioning; undone when a step fails; `wait=True` returns after the first successful poll |
+| `create(source, ...)` | the client and its provisioning, the asset, the binding, then the settings as desired properties; undone when a step fails; `wait=True` returns after the first successful poll |
 | `ensure(source, ...)` | `find`, else `create`: Open-Meteo bills per position, so reuse one |
 | `remove(id, delete_asset=False)` | unprovisions (the provider stops polling) and deletes the client |
 | `wait_for_first_poll(id)` | raises `InstanceConfigError` with the provider's reason when it does not poll the instance |
 | `create_status_device()` | once per environment: the client the provider reports the sources' states to |
 
 Settings are checked before anything is sent: a position in range, history up to 3660 days,
-Open-Meteo variables the model has a channel for, an instance id without a dot. A source's
+Open-Meteo variables the model has a channel for, a writable property on the model for each
+setting, an instance id without a dot. A source's
 identity settings (an Open-Meteo position, an ENTSO-E zone) are locked by the provider at the
 first successful poll; to change them, remove the instance and make another. The platform's
 `enabled` flag on a client does not stop the provider from polling it; `remove` does.
 
 ### Adding a source
 
-Each source is a class. A new one subclasses `Source` with its tag name, its model and the
-tags that identify an instance, and declares its settings as fields, named as its device tags
-in snake_case. It registers itself: `instances()` reads it from then on, and `create` sends it.
+Each source is a class. A new one subclasses `Source` with its name (the value of the property
+`source`), its model and the settings that identify an instance, and declares its settings as
+fields, named as the model's properties in snake_case. It registers itself: `instances()` reads it from then on, and `create` sends it.
 
 ```python
 from typing import ClassVar
 from beacontower.apiproviders import Source
 
+
 class Nordpool(Source):
     name: ClassVar[str] = "nordpool"
-    model_id: ClassVar[str] = "dtmi:apiproviders_nordpool;1.1"
+    model_id: ClassVar[str] = "dtmi:apiproviders_nordpool;1.2"
     identity: ClassVar[tuple[str, ...]] = ("area",)
 
     area: str
 ```
 
 A source the package has no class for is still listed by `status()` and `instances()`, its
-settings as an `OtherSource` holding the tags as they are.
+settings as an `OtherSource` holding the desired properties as they are.
 
 ### Testing against an environment
 

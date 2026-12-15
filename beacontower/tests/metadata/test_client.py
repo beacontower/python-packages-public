@@ -148,17 +148,47 @@ def test_assets_carry_their_tags(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(httpx, "get", lambda *a, **k: _response(200, _ASSETS))
     pump, _, valve, other = _client().get_assets()
     assert pump.tags == ["site:north", "Line:A"]
-    assert (pump.tag("site"), pump.tag("line"), pump.tag("LINE"), pump.tag("floor")) == ("north", "A", "A", None)
     assert valve.tags == [] and other.tags == []
-    assert valve.tag("site") is None
 
 
-def test_a_tag_value_may_hold_a_colon() -> None:
+def test_tags_give_no_values() -> None:
     from beacontower.metadata.datamodel import Asset
 
-    asset = Asset.model_validate({"id": "a", "modelId": "m", "displayName": "A", "tags": ["url:https://example.com", "site"]})
-    assert asset.tag("url") == "https://example.com"
-    assert asset.tag("site") is None
+    assert not hasattr(Asset, "tag")
+
+
+def test_assets_are_selected_by_model_on_any_version(monkeypatch: pytest.MonkeyPatch) -> None:
+    assets = [
+        {"id": "loc-12", "modelId": "dtmi:example:location;1.2", "displayName": "A"},
+        {"id": "loc-13", "modelId": "dtmi:example:location;1.3", "displayName": "B"},
+        {"id": "pump-1", "modelId": "dtmi:example:pump;1", "displayName": "C"},
+    ]
+    monkeypatch.setattr(httpx, "get", lambda *a, **k: _response(200, assets))
+    client = _client()
+    assert [asset.id for asset in client.get_assets(model="dtmi:example:location")] == ["loc-12", "loc-13"]
+    assert [asset.id for asset in client.get_assets(model="dtmi:example:location;1.3")] == ["loc-13"]
+    assert client.get_assets(model="dtmi:example:loc") == []
+    assert client.get_assets()[0].model_name == "dtmi:example:location"
+
+
+@pytest.mark.parametrize(("read", "kind"), [("get_reported_properties", "reported"), ("get_desired_properties", "desired")])
+def test_properties_are_read_from_the_asset(monkeypatch: pytest.MonkeyPatch, read: str, kind: str) -> None:
+    seen: list[str] = []
+    held = {"priceArea": "SE4", "plan": {"steps": [{"at": "06:00", "kw": 3.7}]}, "enabled": True}
+
+    def get(url: str, **kwargs: object) -> httpx.Response:
+        seen.append(url)
+        return _response(200, held)
+
+    monkeypatch.setattr(httpx, "get", get)
+    assert getattr(_client(), read)("site-1") == held
+    assert seen[-1].endswith(f"assets/site-1/properties/{kind}")
+
+
+def test_an_asset_without_properties_reads_as_empty(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(httpx, "get", lambda *a, **k: _response(200, {}))
+    assert _client().get_reported_properties("site-1") == {}
+    assert _client().get_desired_properties("site-1") == {}
 
 
 def test_assets_are_selected_by_tag(monkeypatch: pytest.MonkeyPatch) -> None:
